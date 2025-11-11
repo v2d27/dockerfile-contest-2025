@@ -1,0 +1,123 @@
+# ============================================================================
+# Dockerfile Contest 2025
+# https://devops.vn/webinar/dockerfile-contest-2025/
+#
+# Dockerfile author: Hercules
+# Submitted Date: 2025-11-10
+# GitHub: https://github.com/v2d27
+# Email: ducduc08@gmail.com
+# ============================================================================
+
+
+# ============================================================================
+# Stage 1: Build nginx and itself dependencies
+# https://hub.docker.com/layers/library/nginx/1.28.0-bookworm/images/sha256-588ef88c3d2d17d94bfe7bce527e6e68d352eb0924d63331e279124d8c59d0da
+# ============================================================================
+FROM nginx:1.28.0-bookworm@sha256:515d587000ffd63e133b5b244209bbecc92187dd43d6b8f5220cf66ec830b0ab AS base-nginx
+
+# Install dependencies, create directories, copy binaries and libraries
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends dumb-init curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /distroless/usr/sbin \
+        /distroless/usr/lib \
+        /distroless/usr/lib/x86_64-linux-gnu \
+        /distroless/usr/lib/aarch64-linux-gnu \
+        /distroless/lib \
+        /distroless/lib/x86_64-linux-gnu \
+        /distroless/lib/aarch64-linux-gnu \
+        /distroless/lib64 \
+        /distroless/etc/nginx \
+        /distroless/etc/nginx/conf.d \
+        /distroless/var/cache/nginx \
+        /distroless/var/log/nginx \
+        /distroless/var/run \
+        /distroless/usr/share/nginx/html \
+        /distroless/tmp \
+        /distroless/usr/bin \
+        /distroless/usr/sbin \
+    && cp /usr/sbin/nginx /distroless/usr/sbin/nginx \
+    && cp "$(which dumb-init)" /distroless/usr/sbin/dumb-init \
+    && chmod +x /distroless/usr/sbin/dumb-init \
+    && cp "$(which curl)" /distroless/usr/bin/curl \
+    && chmod +x /distroless/usr/bin/curl \
+    && ldd /usr/sbin/nginx | grep "=> /" | awk '{print $3}' | while read lib; do \
+        if [ -f "$lib" ]; then \
+            dir=$(dirname "$lib"); \
+            mkdir -p "/distroless$dir"; \
+            cp -v "$lib" "/distroless$lib"; \
+        fi; \
+    done \
+    && ldd "$(which curl)" | grep "=> /" | awk '{print $3}' | while read lib; do \
+        if [ -f "$lib" ]; then \
+            dir=$(dirname "$lib"); \
+            mkdir -p "/distroless$dir"; \
+            cp -v "$lib" "/distroless$lib"; \
+        fi; \
+    done \
+    && ARCH=$(uname -m); \
+    if [ "$ARCH" = "x86_64" ]; then \
+        if [ -f /lib64/ld-linux-x86-64.so.2 ]; then \
+            cp -v /lib64/ld-linux-x86-64.so.2 /distroless/lib64/; \
+        elif [ -f /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 ]; then \
+            cp -v /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /distroless/lib/x86_64-linux-gnu/; \
+            mkdir -p /distroless/lib64; \
+            ln -s /lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /distroless/lib64/ld-linux-x86-64.so.2; \
+        fi; \
+    elif [ "$ARCH" = "aarch64" ]; then \
+        if [ -f /lib/ld-linux-aarch64.so.1 ]; then \
+            mkdir -p /distroless/lib; \
+            cp -v /lib/ld-linux-aarch64.so.1 /distroless/lib/; \
+        elif [ -f /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 ]; then \
+            mkdir -p /distroless/lib/aarch64-linux-gnu; \
+            cp -v /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 /distroless/lib/aarch64-linux-gnu/; \
+            mkdir -p /distroless/lib; \
+            ln -s /lib/aarch64-linux-gnu/ld-linux-aarch64.so.1 /distroless/lib/ld-linux-aarch64.so.1; \
+        fi; \
+    fi \
+    && if [ -d /usr/lib/nginx/modules ]; then \
+        mkdir -p /distroless/usr/lib/nginx; \
+        cp -rv /usr/lib/nginx/modules /distroless/usr/lib/nginx/; \
+    fi \
+    && cp -r /etc/nginx/* /distroless/etc/nginx/ \
+    && cp -v /etc/nginx/mime.types /distroless/etc/nginx/mime.types \
+    && rm -rf /distroless/etc/nginx/conf.d/default.conf \
+    && ln -sf /dev/stdout /distroless/var/log/nginx/access.log \
+    && ln -sf /dev/stderr /distroless/var/log/nginx/error.log \
+    && chown -R 65532:65532 /distroless/var/cache/nginx \
+        /distroless/var/log/nginx \
+        /distroless/var/run \
+        /distroless/tmp
+
+RUN cat <<EOF > /distroless/etc/nginx/nginx.conf
+worker_processes auto;
+pid /var/run/nginx.pid;
+error_log /dev/stderr notice;
+
+events {
+  worker_connections 1024;
+}
+
+http {
+  include /etc/nginx/mime.types;
+  default_type application/octet-stream;
+
+  access_log /dev/stdout;
+  sendfile on;
+  tcp_nopush on;
+  keepalive_timeout 65;
+  gzip on;
+
+  # Include the original server configuration
+  include /etc/nginx/conf.d/*.conf;
+}
+EOF
+
+
+# ============================================================================
+# Stage 2: Final distroless stage
+# https://hub.docker.com/layers/library/debian/bookworm-slim/images/sha256-837008499ad3573411dc8e04f9c95d88f938fa4eaff735d8d087a860dccee1a0
+# ============================================================================
+FROM debian:bookworm-slim@sha256:936abff852736f951dab72d91a1b6337cf04217b2a77a5eaadc7c0f2f1ec1758
+
+COPY --from=base-nginx /distroless /distroless

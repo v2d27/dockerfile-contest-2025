@@ -1,0 +1,85 @@
+# ============================================================================
+# Dockerfile Contest 2025
+# https://devops.vn/webinar/dockerfile-contest-2025/
+#
+# Dockerfile author: Hercules
+# Submitted Date: 2025-11-10
+# GitHub: https://github.com/v2d27
+# Email: ducduc08@gmail.com
+# ============================================================================
+
+# ============================================================================
+# Stage 1: Build Application
+# ============================================================================
+FROM node:24-bookworm-slim@sha256:76d0ed0ed93bed4f4376211e9d8fddac4d8b3fbdb54cc45955696001a3c91152 AS builder
+
+WORKDIR /app
+
+ARG PNPM_VERSION=9.13.2
+RUN corepack enable && corepack prepare pnpm@${PNPM_VERSION} --activate
+
+COPY package.json pnpm-lock.yaml ./
+
+ENV LEFTHOOK=false
+
+RUN --mount=type=cache,target=/root/.pnpm-store \
+    pnpm install --frozen-lockfile
+
+# Copy only necessary files
+COPY tsconfig.json tsconfig.node.json vite.config.ts ./
+COPY tailwind.config.ts postcss.config.js ./
+COPY index.html ./
+COPY public ./public
+COPY src ./src
+
+RUN pnpm run build
+
+# ============================================================================
+# Stage 2: Base application (nginx + dumb-init + curl)
+# See details: ./Dockerfile.base
+# https://hub.docker.com/r/hercules9/nginx-bookworm/tags
+# ============================================================================
+FROM hercules9/nginx-bookworm:1.28.0@sha256:846368f684d49102e030621e39f007c636ef093d76137673fcbb153b4c724819 AS base-app
+
+ARG NGINX_HEALTHCHECK_PATH=/health
+
+COPY --from=builder /app/dist /distroless/usr/share/nginx/html
+
+# Use application nginx.conf
+COPY nginx.conf /distroless/etc/nginx/conf.d/app.conf
+
+RUN sed -i "/server {/a location ${NGINX_HEALTHCHECK_PATH} { access_log off; return 200 \"OK\"; add_header Content-Type text/plain; }" /distroless/etc/nginx/conf.d/app.conf
+
+RUN chown -R 65532:65532 /distroless/usr/share/nginx/html && \
+    chmod -R 755 /distroless/usr/share/nginx/html
+
+# ============================================================================
+# Stage 3: Build production image
+# https://console.cloud.google.com/artifacts/docker/distroless/us/gcr.io/static-debian12
+# ============================================================================
+FROM gcr.io/distroless/static-debian12:nonroot@sha256:e8a4044e0b4ae4257efa45fc026c0bc30ad320d43bd4c1a7d5271bd241e386d0
+
+ENV PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+COPY --from=base-app --chown=nonroot:nonroot /distroless /
+
+# Healthcheck using curl
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+    CMD ["/usr/bin/curl", "-f", "http://localhost:3000/health"]
+
+LABEL org.opencontainers.image.title="vite-react-template" \
+      org.opencontainers.image.description="Secure Vite React application with Nginx on Distroless for attending Docker file contest" \
+      org.opencontainers.image.version="0.0.0" \
+      org.opencontainers.image.vendor="Hercules" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.source="https://github.com/v2d27" \
+      org.opencontainers.image.base.name="gcr.io/distroless/static-debian12:nonroot"
+
+EXPOSE 3000
+
+# Distroless images run as nonroot by default (UID 65532)
+# No need to specify USER
+
+# Use dumb-init as the init process to handle signal forwarding
+ENTRYPOINT ["/usr/sbin/dumb-init", "--"]
+CMD ["/usr/sbin/nginx", "-g", "daemon off;"]
